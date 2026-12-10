@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { CLONE_READING_PROMPTS } from '../data/presetVoices';
 import { VoiceProfile } from '../types';
+import { apiPostJson } from '../utils/apiClient';
 import { analyzeAudioPeaks, base64ToBlob, blobToBase64, formatTimecode } from '../utils/audio';
 
 interface VoiceClonerPanelProps {
@@ -241,8 +242,8 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
       setErrorMessage('Please upload a valid audio file (MP3, WAV, M4A, OGG, or WebM).');
       return;
     }
-    if (file.size > 15 * 1024 * 1024) {
-      setErrorMessage('Audio sample must be under 15 MB. Please upload a 5–60 second clip.');
+    if (file.size > 3 * 1024 * 1024) {
+      setErrorMessage('Audio sample must be under 3 MB (5–45 seconds recommended).');
       return;
     }
 
@@ -294,18 +295,7 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
       const audioBase64 = await blobToBase64(sampleBlob);
       const mimeType = (sampleBlob.type || 'audio/webm').split(';')[0];
 
-      const response = await fetch('/api/voices/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64,
-          mimeType,
-          voiceName: cleanName,
-          userNotes: userNotes.trim(),
-        }),
-      });
-
-      const data = (await response.json()) as {
+      const data = await apiPostJson<{
         baseVoice?: VoiceProfile['baseVoice'];
         stylePrompt?: string;
         pitch?: string;
@@ -313,12 +303,12 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
         timbre?: string;
         accent?: string;
         transcript?: string;
-        error?: string;
-      };
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to analyze and clone voice sample.');
-      }
+      }>('/api/voices/analyze', {
+        audioBase64,
+        mimeType,
+        voiceName: cleanName,
+        userNotes: userNotes.trim(),
+      });
 
       const analyzedAudio = await analyzeAudioPeaks(audioBase64, mimeType, 48).catch(() => ({
         durationSec: sampleDurationSec,
@@ -505,7 +495,7 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
                 Drop an audio file here or tap to browse
               </span>
               <span className="text-xs text-slate-500 mt-1">
-                WAV, MP3, M4A, OGG, or WebM · 5 to 60 seconds recommended · Max 15 MB
+                WAV, MP3, M4A, OGG, or WebM · 5 to 45 seconds recommended · Max 3 MB
               </span>
               <input
                 type="file"

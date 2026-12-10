@@ -4,6 +4,7 @@ import {
   Download,
   History,
   Loader2,
+  Lock,
   Mic,
   Sparkles,
   Users,
@@ -20,6 +21,12 @@ import { VoiceClonerPanel } from './components/VoiceClonerPanel';
 import { VoicesDirectory } from './components/VoicesDirectory';
 import { WaveformPlayer } from './components/WaveformPlayer';
 import { DeliveryOptions, GeneratedClip, StudioTab, VoiceProfile } from './types';
+import {
+  apiPostJson,
+  createOrRefreshSession,
+  fetchSessionRequirements,
+  registerAuthRequiredHandler,
+} from './utils/apiClient';
 import {
   analyzeAudioPeaks,
   base64ToBlob,
@@ -77,6 +84,34 @@ export default function App() {
   const [isEnhancing, setIsEnhancing] = useState(false);
   const [studioError, setStudioError] = useState<string | null>(null);
   const [activeClip, setActiveClip] = useState<GeneratedClip | null>(null);
+
+  // Studio Session & Optional Access Code State
+  const [requiresAccessCode, setRequiresAccessCode] = useState(false);
+  const [isUnlocked, setIsUnlocked] = useState(true);
+  const [accessCodeInput, setAccessCodeInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [isUnlocking, setIsUnlocking] = useState(false);
+
+  useEffect(() => {
+    const unregister = registerAuthRequiredHandler(() => {
+      setRequiresAccessCode(true);
+      setIsUnlocked(false);
+    });
+
+    fetchSessionRequirements()
+      .then(async ({ requiresAccessCode: gated }) => {
+        setRequiresAccessCode(gated);
+        if (gated) {
+          setIsUnlocked(false);
+        } else {
+          setIsUnlocked(true);
+          await createOrRefreshSession().catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
+
+    return unregister;
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -150,6 +185,21 @@ export default function App() {
     });
   };
 
+  const handleUnlockStudio = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setIsUnlocking(true);
+    try {
+      await createOrRefreshSession(accessCodeInput.trim());
+      setIsUnlocked(true);
+      setAccessCodeInput('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Invalid studio access code.');
+    } finally {
+      setIsUnlocking(false);
+    }
+  };
+
   const handleEnhanceScript = async () => {
     setStudioError(null);
     if (!scriptText.trim()) {
@@ -158,19 +208,14 @@ export default function App() {
     }
     setIsEnhancing(true);
     try {
-      const response = await fetch('/api/script/enhance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          script: scriptText,
-          mode,
-          tone: delivery.emotion,
-          addBreaths: true,
-        }),
+      const data = await apiPostJson<{ enhancedScript?: string }>('/api/script/enhance', {
+        script: scriptText,
+        mode,
+        tone: delivery.emotion,
+        addBreaths: true,
       });
-      const data = (await response.json()) as { enhancedScript?: string; error?: string };
-      if (!response.ok || !data.enhancedScript) {
-        throw new Error(data.error || 'Could not enhance script.');
+      if (!data.enhancedScript) {
+        throw new Error('Could not enhance script.');
       }
       setScriptText(data.enhancedScript);
     } catch (err) {
@@ -190,40 +235,33 @@ export default function App() {
 
     setIsGenerating(true);
     try {
-      const response = await fetch('/api/tts/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          script: trimmed,
-          mode,
-          voice: {
-            name: selectedVoice.name,
-            baseVoice: selectedVoice.baseVoice,
-            stylePrompt: selectedVoice.stylePrompt,
-            isCloned: selectedVoice.isCloned,
-          },
-          secondaryVoice:
-            mode === 'dialogue'
-              ? {
-                  name: secondaryVoice.name,
-                  baseVoice: secondaryVoice.baseVoice,
-                  stylePrompt: secondaryVoice.stylePrompt,
-                }
-              : undefined,
-          emotion: delivery.emotion,
-          pace: delivery.pace,
-          clarity: delivery.clarity,
-        }),
-      });
-
-      const data = (await response.json()) as {
+      const data = await apiPostJson<{
         audioBase64?: string;
         mimeType?: string;
-        error?: string;
-      };
+      }>('/api/tts/generate', {
+        script: trimmed,
+        mode,
+        voice: {
+          name: selectedVoice.name,
+          baseVoice: selectedVoice.baseVoice,
+          stylePrompt: selectedVoice.stylePrompt,
+          isCloned: selectedVoice.isCloned,
+        },
+        secondaryVoice:
+          mode === 'dialogue'
+            ? {
+                name: secondaryVoice.name,
+                baseVoice: secondaryVoice.baseVoice,
+                stylePrompt: secondaryVoice.stylePrompt,
+              }
+            : undefined,
+        emotion: delivery.emotion,
+        pace: delivery.pace,
+        clarity: delivery.clarity,
+      });
 
-      if (!response.ok || !data.audioBase64) {
-        throw new Error(data.error || 'Voice generation failed.');
+      if (!data.audioBase64) {
+        throw new Error('Voice generation failed.');
       }
 
       const mime = data.mimeType || 'audio/wav';
@@ -357,6 +395,51 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-[1320px] w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        {requiresAccessCode && !isUnlocked ? (
+          <section className="max-w-md mx-auto bg-white border border-slate-200 rounded-xl p-6 sm:p-7 mt-6">
+            <div className="w-11 h-11 rounded-lg bg-slate-100 text-slate-800 flex items-center justify-center mb-4">
+              <Lock className="w-5 h-5" />
+            </div>
+            <h1 className="text-xl font-semibold text-slate-900">Unlock Sarim Voice Clone</h1>
+            <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+              This deployment requires a studio access code before generating or analyzing voices.
+            </p>
+            <form onSubmit={handleUnlockStudio} className="mt-5 space-y-4">
+              <div>
+                <label
+                  htmlFor="studio-access-code"
+                  className="block text-xs font-medium text-slate-700 mb-1.5"
+                >
+                  Studio Access Code
+                </label>
+                <input
+                  id="studio-access-code"
+                  type="password"
+                  required
+                  value={accessCodeInput}
+                  onChange={(e) => setAccessCodeInput(e.target.value)}
+                  placeholder="Enter access code..."
+                  className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-500/30 focus:border-orange-600"
+                />
+              </div>
+
+              {authError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800">
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={isUnlocking || !accessCodeInput.trim()}
+                className="w-full min-h-[44px] rounded-lg bg-orange-600 hover:bg-orange-500 disabled:bg-slate-200 disabled:text-slate-400 text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+              >
+                {isUnlocking ? 'Verifying...' : 'Unlock Studio'}
+              </button>
+            </form>
+          </section>
+        ) : (
+          <>
         {activeTab === 'studio' && (
           <div className="space-y-6">
             {/* Voice Cloning Priority Callout when user has no custom clones yet */}
@@ -865,6 +948,8 @@ export default function App() {
             }}
             onGoToStudio={() => setActiveTab('studio')}
           />
+        )}
+          </>
         )}
       </main>
 

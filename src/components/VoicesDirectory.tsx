@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Check, Loader2, Mic, Pause, Play, Search, Volume2 } from 'lucide-react';
 import { VoiceProfile } from '../types';
+import { apiPostJson } from '../utils/apiClient';
 import { base64ToBlob } from '../utils/audio';
 
 interface VoicesDirectoryProps {
@@ -99,26 +100,21 @@ export const VoicesDirectory: React.FC<VoicesDirectoryProps> = ({
     setLoadingPreviewId(voice.id);
     try {
       const sampleLine = `Hello, I am ${voice.name}. Welcome to Sarim Voice Clone studio.`;
-      const response = await fetch('/api/tts/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          script: sampleLine,
-          mode: 'single',
-          voice: {
-            name: voice.name,
-            baseVoice: voice.baseVoice,
-            stylePrompt: voice.stylePrompt,
-            isCloned: voice.isCloned,
-          },
-          emotion: 'Natural',
-          pace: 'Natural',
-          clarity: 'Studio Crisp',
-        }),
+      const data = await apiPostJson<{ audioBase64?: string }>('/api/tts/generate', {
+        script: sampleLine,
+        mode: 'single',
+        voice: {
+          name: voice.name,
+          baseVoice: voice.baseVoice,
+          stylePrompt: voice.stylePrompt,
+          isCloned: voice.isCloned,
+        },
+        emotion: 'Natural',
+        pace: 'Natural',
+        clarity: 'Studio Crisp',
       });
-      const data = (await response.json()) as { audioBase64?: string; error?: string };
-      if (!response.ok || !data.audioBase64) {
-        throw new Error(data.error || 'Could not generate voice preview.');
+      if (!data.audioBase64) {
+        throw new Error('Could not generate voice preview.');
       }
       previewCacheRef.current[voice.id] = data.audioBase64;
       await playBase64(data.audioBase64, 'audio/wav');
