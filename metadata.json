@@ -1,0 +1,6 @@
+{
+  "name": "Sarim Voice Clone",
+  "description": "Clone any voice from an audio sample or microphone recording, transform scripts into lifelike speech, and download studio-quality audio.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
