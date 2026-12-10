@@ -47,6 +47,9 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
 
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const recordStartTimeRef = useRef<number>(0);
+
   // Captured sample state
   const [sampleBlob, setSampleBlob] = useState<Blob | null>(null);
   const [sampleFileName, setSampleFileName] = useState<string>('');
@@ -70,20 +73,22 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
   const [editingStyleText, setEditingStyleText] = useState('');
 
   useEffect(() => {
-    let interval: number | undefined;
-    if (isRecording) {
-      interval = window.setInterval(() => {
-        setRecordSeconds((prev) => {
-          if (prev >= 59) {
-            stopRecording();
-            return 60;
-          }
-          return prev + 1;
-        });
-      }, 1000);
+    if (!isRecording) return;
+
+    if (analyserRef.current) {
+      drawLiveWaveform(analyserRef.current);
     }
+
+    const interval = window.setInterval(() => {
+      const elapsed = Math.floor((Date.now() - recordStartTimeRef.current) / 1000);
+      setRecordSeconds(elapsed);
+      if (elapsed >= 60) {
+        stopRecording();
+      }
+    }, 250);
+
     return () => {
-      if (interval) window.clearInterval(interval);
+      window.clearInterval(interval);
     };
   }, [isRecording]);
 
@@ -104,6 +109,7 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
       cancelAnimationFrame(animFrameRef.current);
       animFrameRef.current = null;
     }
+    analyserRef.current = null;
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => undefined);
       audioCtxRef.current = null;
@@ -175,6 +181,7 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 128;
       source.connect(analyser);
+      analyserRef.current = analyser;
 
       const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
@@ -202,11 +209,11 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
         cleanupRecorderResources();
       };
 
+      recordStartTimeRef.current = Date.now();
       setRecordSeconds(0);
       setSampleBlob(null);
       setIsRecording(true);
       recorder.start(200);
-      requestAnimationFrame(() => drawLiveWaveform(analyser));
     } catch {
       setErrorMessage(
         'Microphone access was denied or unavailable. Allow microphone permission or upload a voice file.'
@@ -216,8 +223,10 @@ export const VoiceClonerPanel: React.FC<VoiceClonerPanelProps> = ({
   };
 
   const stopRecording = () => {
+    const elapsed = Math.max(1, Math.round((Date.now() - recordStartTimeRef.current) / 1000));
     setIsRecording(false);
-    setSampleDurationSec(recordSeconds);
+    setRecordSeconds(elapsed);
+    setSampleDurationSec(elapsed);
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
