@@ -22,6 +22,9 @@ const ALLOWED_AUDIO_MIMES = new Set([
 // Stay safely under Vercel's 4.5 MB serverless body ceiling (~4.2 MB raw JSON / ~3 MB binary audio)
 export const MAX_AUDIO_BASE64_CHARS = 4_200_000;
 
+const PRIMARY_MULTIMODAL_MODEL = 'gemini-3.5-flash-lite';
+const SECONDARY_MULTIMODAL_MODEL = 'gemini-4-hydrogen';
+
 function sanitizeBaseVoice(name?: string): BaseVoiceName {
   if (name && (ALLOWED_BASE_VOICES as readonly string[]).includes(name)) {
     return name as BaseVoiceName;
@@ -32,6 +35,10 @@ function sanitizeBaseVoice(name?: string): BaseVoiceName {
 function getApiKey(): string {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key || key === 'MY_GEMINI_API_KEY') {
+    console.error(
+      '[Sarim Voice Clone][ConfigError]',
+      JSON.stringify({ apiKeyConfigured: false, reason: 'GEMINI_API_KEY missing or placeholder' })
+    );
     throw new HttpError(
       500,
       'GEMINI_API_KEY is not configured on the server. Add it in Vercel Environment Variables or Settings > Secrets.'
@@ -76,37 +83,151 @@ function ensureClients(): { ai: GoogleGenAI; ttsAi: GoogleGenAI } {
   };
 }
 
-async function withTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+interface ParsedGeminiFailure {
+  httpStatus?: number;
+  apiCode?: number | string;
+  apiStatus?: string;
+  message: string;
+}
+
+function scrubSensitiveStrings(input: string): string {
+  return input
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED_TOKEN]');
+}
+
+function parseGeminiFailure(error: unknown): ParsedGeminiFailure {
+  const errObj = error as {
+    status?: number;
+    code?: number | string;
+    message?: string;
+  } | null;
+
+  const rawMessage = errObj?.message || (error instanceof Error ? error.message : String(error));
+  let httpStatus = typeof errObj?.status === 'number' ? errObj.status : undefined;
+  let apiCode: number | string | undefined = errObj?.code;
+  let apiStatus: string | undefined;
+  let message = rawMessage;
+
+  // @google/genai ApiError often serializes upstream Google API error JSON inside err.message
+  const jsonStart = rawMessage.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart)) as {
+        error?: {
+          code?: number | string;
+          status?: string;
+          message?: string;
+        };
+        code?: number | string;
+        status?: string;
+        message?: string;
+      };
+      const inner = parsed.error ?? parsed;
+      if (inner.code !== undefined) apiCode = inner.code;
+      if (typeof inner.code === 'number' && !httpStatus) httpStatus = inner.code;
+      if (typeof inner.status === 'string') apiStatus = inner.status;
+      if (typeof inner.message === 'string' && inner.message.trim()) {
+        message = inner.message.trim();
+      }
+    } catch {
+      // keep rawMessage if JSON parse fails
+    }
+  }
+
+  return {
+    httpStatus,
+    apiCode,
+    apiStatus,
+    message: scrubSensitiveStrings(message),
+  };
+}
+
+class UpstreamGeminiError extends Error {
+  operation: string;
+  modelName: string;
+  httpStatus?: number;
+  apiCode?: number | string;
+  apiStatus?: string;
+
+  constructor(operation: string, modelName: string, parsed: ParsedGeminiFailure) {
+    super(parsed.message);
+    this.operation = operation;
+    this.modelName = modelName;
+    this.httpStatus = parsed.httpStatus;
+    this.apiCode = parsed.apiCode;
+    this.apiStatus = parsed.apiStatus;
+  }
+}
+
+function isTransientUpstreamFailure(parsed: ParsedGeminiFailure): boolean {
+  const status = parsed.httpStatus ?? (typeof parsed.apiCode === 'number' ? parsed.apiCode : undefined);
+  const apiStatus = (parsed.apiStatus ?? '').toUpperCase();
+  const msg = parsed.message.toLowerCase();
+
+  if (status === 503 || status === 502 || status === 504 || status === 500) {
+    return true;
+  }
+  if (apiStatus === 'UNAVAILABLE' || apiStatus === 'INTERNAL' || apiStatus === 'DEADLINE_EXCEEDED') {
+    return true;
+  }
+  return (
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed') ||
+    msg.includes('socket hang up')
+  );
+}
+
+async function callGeminiWithRetry<T>(
+  operation: string,
+  modelName: string,
+  fn: () => Promise<T>,
+  maxAttempts = 3
+): Promise<T> {
+  let lastParsed: ParsedGeminiFailure | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       return await fn();
     } catch (error) {
-      lastError = error;
-      const msg = error instanceof Error ? error.message.toLowerCase() : '';
-      const isTransient =
-        msg.includes('503') ||
-        msg.includes('unavailable') ||
-        msg.includes('overloaded') ||
-        msg.includes('econnreset');
-      if (!isTransient || attempt === maxAttempts - 1) {
-        throw error;
+      const parsed = parseGeminiFailure(error);
+      lastParsed = parsed;
+
+      const transient = isTransientUpstreamFailure(parsed);
+      console.error(
+        '[Sarim Voice Clone][GeminiAPIError]',
+        JSON.stringify({
+          operation,
+          model: modelName,
+          attempt,
+          maxAttempts,
+          transient,
+          httpStatus: parsed.httpStatus ?? null,
+          apiCode: parsed.apiCode ?? null,
+          apiStatus: parsed.apiStatus ?? null,
+          message: parsed.message,
+          apiKeyConfigured: Boolean(
+            process.env.GEMINI_API_KEY?.trim() &&
+              process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+          ),
+        })
+      );
+
+      if (!transient || attempt === maxAttempts) {
+        throw new UpstreamGeminiError(operation, modelName, parsed);
       }
-      await new Promise((resolve) => setTimeout(resolve, 400 * Math.pow(2, attempt)));
+
+      const backoffMs = 400 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 150);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
     }
   }
-  throw lastError;
-}
 
-function extractCleanMessage(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as { error?: { message?: string }; message?: string };
-    if (parsed?.error?.message) return parsed.error.message;
-    if (parsed?.message) return parsed.message;
-  } catch {
-    // plain text error
-  }
-  return raw;
+  throw new UpstreamGeminiError(
+    operation,
+    modelName,
+    lastParsed ?? { message: 'Unknown upstream Gemini error.' }
+  );
 }
 
 export function normalizeServiceError(error: unknown): {
@@ -122,43 +243,80 @@ export function normalizeServiceError(error: unknown): {
     };
   }
 
-  const rawMessage =
-    error instanceof Error ? error.message : 'An unexpected server error occurred.';
-  const cleanMessage = extractCleanMessage(rawMessage);
-  const lower = rawMessage.toLowerCase();
+  if (error instanceof UpstreamGeminiError) {
+    const code =
+      error.httpStatus ??
+      (typeof error.apiCode === 'number' ? error.apiCode : undefined);
+    const apiStatus = (error.apiStatus ?? '').toUpperCase();
+    const lower = error.message.toLowerCase();
 
-  if (
-    lower.includes('api_key_invalid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('not configured')
-  ) {
+    // 1. Invalid or unauthenticated API key
+    if (
+      code === 401 ||
+      apiStatus === 'UNAUTHENTICATED' ||
+      lower.includes('api_key_invalid') ||
+      lower.includes('api key not valid') ||
+      lower.includes('api key expired')
+    ) {
+      return {
+        status: 500,
+        message:
+          'Server GEMINI_API_KEY is invalid or expired. Verify GEMINI_API_KEY in Vercel Environment Variables.',
+      };
+    }
+
+    // 2. Permission denied / API disabled / billing or access restriction
+    if (code === 403 || apiStatus === 'PERMISSION_DENIED') {
+      return {
+        status: 403,
+        message: `Gemini API permission denied for model ${error.modelName}: ${error.message}`,
+      };
+    }
+
+    // 3. Model unavailable / not found / unsupported for endpoint
+    if (code === 404 || apiStatus === 'NOT_FOUND') {
+      return {
+        status: 502,
+        message: `Gemini model "${error.modelName}" is unavailable or unsupported on this API endpoint: ${error.message}`,
+      };
+    }
+
+    // 4. Quota exhaustion / rate limit
+    if (code === 429 || apiStatus === 'RESOURCE_EXHAUSTED') {
+      return {
+        status: 429,
+        message: `Gemini API quota or rate limit exceeded for ${error.modelName}. ${error.message}`,
+      };
+    }
+
+    // 5. Invalid request / unsupported audio payload / bad arguments
+    if (code === 400 || apiStatus === 'INVALID_ARGUMENT') {
+      return {
+        status: 400,
+        message: `Invalid request for ${error.modelName}: ${error.message}`,
+      };
+    }
+
+    // 6. Genuine upstream overload / temporary unavailability
+    if (code === 503 || apiStatus === 'UNAVAILABLE') {
+      return {
+        status: 503,
+        message: `Gemini model "${error.modelName}" is temporarily overloaded (${error.message}). Please try again shortly.`,
+      };
+    }
+
+    // 7. Other upstream 5xx / timeout
     return {
-      status: 500,
-      message:
-        'The server GEMINI_API_KEY is missing or invalid. Verify it in your environment variables.',
+      status: code && code >= 500 && code < 600 ? code : 502,
+      message: `Upstream Gemini error (${error.modelName}): ${error.message}`,
     };
   }
-  if (lower.includes('resource_exhausted') || lower.includes('429')) {
-    return {
-      status: 429,
-      message:
-        'Upstream speech synthesis quota or rate limit reached. Please wait a moment and try again.',
-    };
-  }
-  if (lower.includes('unavailable') || lower.includes('503')) {
-    return {
-      status: 503,
-      message:
-        'The AI model is temporarily experiencing high demand. Please retry in a few seconds.',
-    };
-  }
-  if (lower.includes('invalid_argument') || lower.includes('400')) {
-    return {
-      status: 400,
-      message: `Request could not be processed: ${cleanMessage}`,
-    };
-  }
-  return { status: 500, message: cleanMessage };
+
+  const fallbackMessage = scrubSensitiveStrings(
+    error instanceof Error ? error.message : 'An unexpected server error occurred.'
+  );
+  console.error('[Sarim Voice Clone][UnhandledServiceError]', fallbackMessage);
+  return { status: 500, message: fallbackMessage };
 }
 
 export interface AnalyzeVoiceInput {
@@ -216,39 +374,69 @@ Return JSON with:
 6. accent: Concise accent/dialect label detected (e.g., "Neutral North American", "South Asian English", "British RP", "Global English").
 7. transcript: Accurate brief transcript of the spoken sample (or description if non-verbal).`;
 
-  const response = await withTransientRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: normalizedMime,
-              data: audioBase64,
-            },
-          },
-          { text: analysisPrompt },
-        ],
-      },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            baseVoice: { type: Type.STRING },
-            stylePrompt: { type: Type.STRING },
-            pitch: { type: Type.STRING },
-            pace: { type: Type.STRING },
-            timbre: { type: Type.STRING },
-            accent: { type: Type.STRING },
-            transcript: { type: Type.STRING },
-          },
-          required: ['baseVoice', 'stylePrompt', 'pitch', 'pace', 'timbre', 'accent', 'transcript'],
+  const contents = {
+    parts: [
+      {
+        inlineData: {
+          mimeType: normalizedMime,
+          data: audioBase64,
         },
       },
-    })
-  );
+      { text: analysisPrompt },
+    ],
+  };
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      baseVoice: { type: Type.STRING },
+      stylePrompt: { type: Type.STRING },
+      pitch: { type: Type.STRING },
+      pace: { type: Type.STRING },
+      timbre: { type: Type.STRING },
+      accent: { type: Type.STRING },
+      transcript: { type: Type.STRING },
+    },
+    required: ['baseVoice', 'stylePrompt', 'pitch', 'pace', 'timbre', 'accent', 'transcript'],
+  };
+
+  let response;
+  try {
+    response = await callGeminiWithRetry('analyzeVoiceSample', PRIMARY_MULTIMODAL_MODEL, () =>
+      ai.models.generateContent({
+        model: PRIMARY_MULTIMODAL_MODEL,
+        contents,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      })
+    );
+  } catch (primaryErr) {
+    // Only fall back on genuine temporary availability/overload errors, never on 400/401/403/429
+    if (
+      primaryErr instanceof UpstreamGeminiError &&
+      (primaryErr.httpStatus === 503 || primaryErr.apiStatus === 'UNAVAILABLE')
+    ) {
+      response = await callGeminiWithRetry(
+        'analyzeVoiceSample:fallback',
+        SECONDARY_MULTIMODAL_MODEL,
+        () =>
+          ai.models.generateContent({
+            model: SECONDARY_MULTIMODAL_MODEL,
+            contents,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema,
+            },
+          }),
+        2
+      );
+    } else {
+      throw primaryErr;
+    }
+  }
 
   const parsed = JSON.parse((response.text ?? '{}').trim()) as {
     baseVoice?: string;
@@ -383,9 +571,10 @@ export async function generateSpeechAudio(input: GenerateSpeechInput) {
       });
     });
 
-    const response = await withTransientRetry(() =>
+    const dialogueModel = 'gemini-3.8-flash-tts';
+    const response = await callGeminiWithRetry('generateSpeechAudio:dialogue', dialogueModel, () =>
       ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-tts',
+        model: dialogueModel,
         contents: [
           {
             role: 'user',
@@ -424,7 +613,7 @@ export async function generateSpeechAudio(input: GenerateSpeechInput) {
     return {
       audioBase64: base64Audio,
       mimeType: 'audio/wav',
-      modelUsed: 'gemini-3.8-flash-tts',
+      modelUsed: dialogueModel,
     };
   }
 
@@ -442,7 +631,7 @@ export async function generateSpeechAudio(input: GenerateSpeechInput) {
     styleModifiers.push(`Recording texture: ${cleanClarity}`);
   }
 
-  const response = await withTransientRetry(() =>
+  const response = await callGeminiWithRetry('generateSpeechAudio:single', modelName, () =>
     ttsAi.models.generateContent({
       model: modelName,
       contents: [
@@ -516,15 +705,36 @@ export async function enhanceScriptText(input: EnhanceScriptInput) {
             : 'Do not add special tags.'
         } Preserve the original meaning and keep roughly the same length. Return ONLY the polished script with no commentary.\n\nDraft:\n${trimmed}`;
 
-  const response = await withTransientRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    })
-  );
+  let response;
+  try {
+    response = await callGeminiWithRetry('enhanceScriptText', PRIMARY_MULTIMODAL_MODEL, () =>
+      ai.models.generateContent({
+        model: PRIMARY_MULTIMODAL_MODEL,
+        contents: prompt,
+      })
+    );
+  } catch (primaryErr) {
+    if (
+      primaryErr instanceof UpstreamGeminiError &&
+      (primaryErr.httpStatus === 503 || primaryErr.apiStatus === 'UNAVAILABLE')
+    ) {
+      response = await callGeminiWithRetry(
+        'enhanceScriptText:fallback',
+        SECONDARY_MULTIMODAL_MODEL,
+        () =>
+          ai.models.generateContent({
+            model: SECONDARY_MULTIMODAL_MODEL,
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          }),
+        2
+      );
+    } else {
+      throw primaryErr;
+    }
+  }
 
   return {
     enhancedScript: (response.text ?? trimmed).trim(),
